@@ -1129,6 +1129,7 @@
       },
       exegesisCache: {},
       pendingExegesis: {},
+      exegesisError: {},
       settings: {
         scriptureDuration: 4,
         reflectionDuration: 2,
@@ -1581,16 +1582,23 @@
             ...payload
           };
 
-          const res = await fetch(APPS_SCRIPT_URL, {
-            method: 'POST',
-            mode: 'cors',
-            redirect: 'follow',
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: JSON.stringify(body)
-          });
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 25000);
+          try {
+            const res = await fetch(APPS_SCRIPT_URL, {
+              method: 'POST',
+              mode: 'cors',
+              redirect: 'follow',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify(body),
+              signal: controller.signal
+            });
 
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          return await res.json();
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return await res.json();
+          } finally {
+            clearTimeout(timeoutId);
+          }
         } catch (err) {
           console.warn("API request failed:", err);
           return { success: false, error: err.toString() };
@@ -1840,9 +1848,10 @@
     class ExegesisManager {
       static async requestForReading(reading) {
         const dateKey = `${AppState.todayStr}_${reading.id}`;
-        if (AppState.exegesisCache[dateKey]) return;
+        if (AppState.exegesisCache[dateKey] || AppState.pendingExegesis[dateKey]) return;
 
         AppState.pendingExegesis[dateKey] = true;
+        delete AppState.exegesisError[dateKey];
         Router.updateExegesisButtonState(reading.id, true);
 
         try {
@@ -1855,9 +1864,15 @@
           if (res && res.success && res.exegesis) {
             AppState.exegesisCache[dateKey] = res.exegesis;
             localStorage.setItem(STORAGE_KEY_EXEGESIS_CACHE, JSON.stringify(AppState.exegesisCache));
+          } else {
+            const rawErr = (res && res.error) ? String(res.error) : '';
+            AppState.exegesisError[dateKey] = /503|service_unavailable|high demand/i.test(rawErr)
+              ? 'AI commentary is temporarily busy (Gemini 503). Please try again shortly.'
+              : (rawErr || 'Unable to generate commentary right now.');
           }
         } catch (e) {
           console.warn("Exegesis error:", e);
+          AppState.exegesisError[dateKey] = 'Commentary request timed out or failed. Please try again.';
         } finally {
           delete AppState.pendingExegesis[dateKey];
           Router.refreshExegesisContainer(reading.id);
@@ -1930,37 +1945,81 @@
         if (btn2) { btn2.textContent = isLoading ? 'Reflecting...' : 'Explore this reading (AI Exegesis)'; btn2.disabled = isLoading; }
       }
 
+      static renderBishopBarronHomilyHtml() {
+        if (!AppState.isWeekend) return '';
+        return `
+          <div class="exegesis-box" style="margin: 18px 0; border-radius: var(--radius); border-left-width: 3px;">
+            <div style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); font-weight: 700; font-family: var(--font-sans);">
+              Weekend Homily • Bishop Barron
+            </div>
+            <p style="font-size: 0.92rem; margin: 6px 0 12px; font-family: var(--font-sans); color: var(--text-muted);">
+              Listen to this week's homily and commentary on Word on Fire:
+            </p>
+            <a href="https://www.youtube.com/@BishopBarron/videos" target="_blank" rel="noopener" class="btn btn-secondary" style="font-size: 0.92rem; padding: 10px;">
+              Open Bishop Barron's Homily ↗
+            </a>
+          </div>
+        `;
+      }
+
+      static renderExegesisSectionHtml(reading, isPractice) {
+        if (!reading) return '';
+        const dateKey = `${AppState.todayStr}_${reading.id}`;
+        const cached = AppState.exegesisCache[dateKey] || null;
+        const isGenerating = Boolean(AppState.pendingExegesis[dateKey]);
+        const errorMsg = AppState.exegesisError[dateKey] || '';
+        const btnId = isPractice ? 'btn-practice-generate-exegesis' : 'btn-standalone-generate-exegesis';
+
+        if (cached) {
+          return `
+            <div class="exegesis-box">
+              <div class="exegesis-box-header">
+                <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 600;">
+                  Theological Commentary — ${reading.title}
+                </span>
+                <button class="btn-quiet" id="btn-read-exegesis" style="padding: 2px 8px; font-size: 0.84rem; color: var(--accent);">
+                  ${sound.isSpeaking ? '⏹ Stop Voice' : '🔊 Listen to Commentary'}
+                </button>
+              </div>
+              <div>${TextFormatter.formatExegesisHtml(cached)}</div>
+            </div>
+          `;
+        }
+
+        return `
+          ${errorMsg ? `<p style="color: var(--danger); font-size: 0.86rem; text-align: center; margin-bottom: 8px;">${errorMsg}</p>` : ''}
+          <button class="btn btn-quiet" id="${btnId}" ${isGenerating ? 'disabled' : ''}>
+            ${isGenerating ? 'Reflecting...' : 'Explore this reading (AI Exegesis)'}
+          </button>
+        `;
+      }
+
       static refreshExegesisContainer(readingId) {
         const currentReading = AppState.readings[AppState.currentReadingIndex];
         if (!currentReading || currentReading.id !== readingId) return;
 
         const dateKey = `${AppState.todayStr}_${readingId}`;
         const cached = AppState.exegesisCache[dateKey];
-        if (!cached) return;
-
         const box1 = document.getElementById('practice-exegesis-box');
         const box2 = document.getElementById('standalone-exegesis-box');
-        const exegesisHtml = `
-          <div class="exegesis-box">
-            <div class="exegesis-box-header">
-              <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 600;">
-                Theological Commentary — ${currentReading.title}
-              </span>
-              <button class="btn-quiet" id="btn-read-exegesis" style="padding: 2px 8px; font-size: 0.84rem; color: var(--accent);">
-                ${sound.isSpeaking ? '⏹ Stop Voice' : '🔊 Listen to Commentary'}
-              </button>
-            </div>
-            <div>${TextFormatter.formatExegesisHtml(cached)}</div>
-          </div>
-        `;
 
         if (box1) {
-          box1.innerHTML = exegesisHtml;
-          Router.bindExegesisSpeech(cached);
+          box1.innerHTML = Router.renderExegesisSectionHtml(currentReading, true);
+          if (cached) {
+            Router.bindExegesisSpeech(cached);
+          } else {
+            const btn1 = document.getElementById('btn-practice-generate-exegesis');
+            if (btn1) btn1.addEventListener('click', () => ExegesisManager.requestForReading(currentReading));
+          }
         }
         if (box2) {
-          box2.innerHTML = exegesisHtml;
-          Router.bindExegesisSpeech(cached);
+          box2.innerHTML = Router.renderExegesisSectionHtml(currentReading, false);
+          if (cached) {
+            Router.bindExegesisSpeech(cached);
+          } else {
+            const btn2 = document.getElementById('btn-standalone-generate-exegesis');
+            if (btn2) btn2.addEventListener('click', () => ExegesisManager.requestForReading(currentReading));
+          }
         }
       }
 
@@ -2153,19 +2212,6 @@
               <p style="font-family: var(--font-serif); font-size: 0.95rem; line-height: 1.7; margin-bottom: 0; color: var(--text-main);">
                 ${saint.summary}
               </p>
-            </div>
-          ` : ''}
-
-          <!-- Weekend Bishop Barron Homily Link Card (Available Saturday & Sunday) -->
-          ${AppState.isWeekend ? `
-            <div class="card" style="border-left: 3px solid var(--accent); padding: 16px 18px;">
-              <span style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); font-weight: 700;">
-                Weekend Homily • Bishop Barron
-              </span>
-              <p style="font-size: 0.92rem; margin: 8px 0 14px;">Listen to this week's homily and commentary on Word on Fire:</p>
-              <a href="https://www.youtube.com/@BishopBarron/videos" target="_blank" rel="noopener" class="btn btn-secondary" style="font-size:0.92rem; padding: 10px;">
-                Open Bishop Barron's Homily ↗
-              </a>
             </div>
           ` : ''}
 
@@ -2406,24 +2452,10 @@
             </div>
 
             <div id="practice-exegesis-box">
-              ${cachedExegesis ? `
-                <div class="exegesis-box">
-                  <div class="exegesis-box-header">
-                    <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 600;">
-                      Theological Commentary — ${current.title}
-                    </span>
-                    <button class="btn-quiet" id="btn-read-exegesis" style="padding: 2px 8px; font-size: 0.84rem; color: var(--accent);">
-                      ${sound.isSpeaking ? '⏹ Stop Voice' : '🔊 Listen to Commentary'}
-                    </button>
-                  </div>
-                  <div>${TextFormatter.formatExegesisHtml(cachedExegesis)}</div>
-                </div>
-              ` : `
-                <button class="btn btn-quiet" id="btn-practice-generate-exegesis">
-                  ${isGenerating ? 'Reflecting...' : 'Explore this reading (AI Exegesis)'}
-                </button>
-              `}
+              ${Router.renderExegesisSectionHtml(current, true)}
             </div>
+
+            ${Router.renderBishopBarronHomilyHtml()}
 
             <div style="margin-top: 24px;">
               <button class="btn btn-primary" id="btn-to-reflection">Continue to Reflection →</button>
@@ -3007,24 +3039,10 @@
             </div>
 
             <div id="standalone-exegesis-box">
-              ${cachedExegesis ? `
-                <div class="exegesis-box">
-                  <div class="exegesis-box-header">
-                    <span style="font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); font-weight: 600;">
-                      Theological Commentary — ${current ? current.title : ''}
-                    </span>
-                    <button class="btn-quiet" id="btn-read-exegesis" style="padding: 2px 8px; font-size: 0.84rem; color: var(--accent);">
-                      ${sound.isSpeaking ? '⏹ Stop Voice' : '🔊 Listen to Commentary'}
-                    </button>
-                  </div>
-                  <div>${TextFormatter.formatExegesisHtml(cachedExegesis)}</div>
-                </div>
-              ` : `
-                <button class="btn btn-quiet" id="btn-standalone-generate-exegesis">
-                  ${isGenerating ? 'Reflecting...' : 'Explore this reading (AI Exegesis)'}
-                </button>
-              `}
+              ${Router.renderExegesisSectionHtml(current, false)}
             </div>
+
+            ${Router.renderBishopBarronHomilyHtml()}
 
             <div style="margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--border);">
               <button class="btn btn-primary" id="btn-go-to-reflection-standalone">Go to Reflection Journal →</button>
