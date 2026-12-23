@@ -112,7 +112,8 @@ class NudgeReceiver : BroadcastReceiver() {
                     )
 
                     val notif = NotificationCompat.Builder(context, NudgeScheduler.CHANNEL_ID)
-                        .setSmallIcon(android.R.drawable.ic_menu_compass)
+                        .setSmallIcon(R.drawable.ic_stat_anchor)
+                        .setColor(0xFFC6A477.toInt())
                         .setContentTitle(title)
                         .setContentText(text)
                         .setStyle(NotificationCompat.BigTextStyle().bigText(text))

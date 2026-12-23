@@ -21,6 +21,10 @@ export const metadata: Metadata = {
   description:
     "A quiet companion for daily Scripture, prayer, stillness, and one lived intention.",
   manifest: "/manifest.webmanifest",
+  icons: {
+    icon: "/icons/icon-192.svg",
+    apple: "/icons/icon-512.svg",
+  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "black-translucent",
