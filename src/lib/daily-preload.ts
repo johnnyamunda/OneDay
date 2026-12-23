@@ -1,0 +1,730 @@
+import crypto from "crypto";
+import { GoogleGenAI, Type } from "@google/genai";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { isSaturdaySAST } from "./sast";
+import { getSaturdayBeautifulReading } from "./saturday-readings";
+import { fetchDailyUniversalis } from "./universalis";
+import { pcmToWavBuffer } from "./pcm-to-wav";
+import { sanitizeForSpeech } from "./text-formatter";
+import { mapSettingsRow } from "./settings-service";
+import type {
+  EntryAngles,
+  ReadingItem,
+  SaintOfDay,
+  UserProfileSettings,
+} from "./types";
+
+const SIGNED_URL_TTL_SECONDS = 60 * 60 * 12;
+
+export const SERENITY_PRAYER_VOICE = "Charon";
+export const PERMANENT_TTS_DATE_KEY = "permanent";
+
+export interface TtsCacheIdentity {
+  clipped: string;
+  cacheKey: string;
+  storagePath: string;
+}
+
+export function computeTtsCacheIdentity(params: {
+  dateKey: string;
+  cacheKeyPrefix: string;
+  voiceName: string;
+  text: string;
+  readingTitle?: string;
+  isPatristic?: boolean;
+}): TtsCacheIdentity {
+  const cleanedText = sanitizeForSpeech(
+    params.text,
+    params.readingTitle || "",
+    Boolean(params.isPatristic)
+  );
+  const clipped = cleanedText.slice(0, 4800);
+  const hash = crypto
+    .createHash("sha256")
+    .update(`${params.voiceName}:${clipped}`)
+    .digest("hex")
+    .slice(0, 20);
+  const safePrefix = (params.cacheKeyPrefix || "audio").replace(
+    /[^a-z0-9_-]/gi,
+    ""
+  );
+  return {
+    clipped,
+    cacheKey: `${params.dateKey}_${safePrefix}_${params.voiceName}_${hash}`,
+    storagePath: `${params.dateKey}/${safePrefix}-${params.voiceName}-${hash}.wav`,
+  };
+}
+
+export class TimeoutError extends Error {
+  constructor(label: string, ms: number) {
+    super(`${label} (after ${Math.round(ms / 1000)}s)`);
+    this.name = "TimeoutError";
+  }
+}
+
+export function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label = "Operation timed out"
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new TimeoutError(label, ms)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+export async function generateExegesisText(params: {
+  apiKey: string;
+  exegesisPrompt: string;
+  readingTitle: string;
+  readingText: string;
+  timeoutMs?: number;
+}): Promise<string> {
+  const timeoutMs = params.timeoutMs ?? 15000;
+  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model,
+      contents: `${params.exegesisPrompt}\n\nPassage title: ${params.readingTitle}\n\n${params.readingText}`,
+      config: {
+        temperature: 0.45,
+        maxOutputTokens: 900,
+      },
+    }),
+    timeoutMs,
+    "Context generation timed out"
+  );
+
+  const exegesis = response.text?.trim();
+  if (!exegesis) {
+    throw new Error("Empty response from Gemini.");
+  }
+  return exegesis;
+}
+
+export async function generateEntryAnglesData(params: {
+  apiKey: string;
+  readingTitle: string;
+  readingText: string;
+  timeoutMs?: number;
+}): Promise<EntryAngles> {
+  const timeoutMs = params.timeoutMs ?? 15000;
+  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+
+  const prompt = [
+    "You are a quiet, grounded Catholic/Christian spiritual director helping someone pray at 3:30 AM when today's Scripture reading feels dry or flat.",
+    "Do NOT preach, flatter, or write long essays. Keep every word crisp, warm, and honest.",
+    "Return three concise entry doors into this exact passage:",
+    "1. phraseToSitWith: one short direct phrase (5-12 words) quoted from the passage, plus a 1-sentence note on why it carries quiet weight.",
+    "2. humanTension: 1-2 short sentences naming the ordinary human struggle inside the passage (waiting, doubt, weariness, pride, fear, mercy).",
+    "3. groundedQuestion: one concrete, plain-English question for today (no clichés, no churchy jargon).",
+    `Reading: ${params.readingTitle}`,
+    params.readingText,
+  ].join("\n\n");
+
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        temperature: 0.55,
+        maxOutputTokens: 500,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            phraseToSitWith: {
+              type: Type.OBJECT,
+              properties: {
+                phrase: { type: Type.STRING },
+                note: { type: Type.STRING },
+              },
+              required: ["phrase", "note"],
+            },
+            humanTension: { type: Type.STRING },
+            groundedQuestion: { type: Type.STRING },
+          },
+          required: ["phraseToSitWith", "humanTension", "groundedQuestion"],
+        },
+      },
+    }),
+    timeoutMs,
+    "Entry angles timed out"
+  );
+
+  const parsed = JSON.parse(response.text || "{}") as EntryAngles;
+  if (
+    !parsed.phraseToSitWith?.phrase ||
+    !parsed.humanTension ||
+    !parsed.groundedQuestion
+  ) {
+    throw new Error("Incomplete entry angles returned by Gemini.");
+  }
+  return parsed;
+}
+
+export async function generateAndCacheTtsAudio(params: {
+  admin: SupabaseClient;
+  dbClient: SupabaseClient;
+  dateKey: string;
+  cacheKeyPrefix: string;
+  voiceName: string;
+  text: string;
+  readingTitle?: string;
+  isPatristic?: boolean;
+  timeoutMs?: number;
+}): Promise<{
+  audioUrl: string;
+  voiceName: string;
+  cached: boolean;
+  cacheKey: string;
+}> {
+  const timeoutMs = params.timeoutMs ?? 25000;
+  const { clipped, cacheKey, storagePath } = computeTtsCacheIdentity({
+    dateKey: params.dateKey,
+    cacheKeyPrefix: params.cacheKeyPrefix,
+    voiceName: params.voiceName,
+    text: params.text,
+    readingTitle: params.readingTitle,
+    isPatristic: params.isPatristic,
+  });
+
+  // Check Supabase Storage cache first for instant replay across Tablet / Phone / Web
+  const { data: existing } = await params.dbClient
+    .from("tts_audio_cache")
+    .select("storage_path")
+    .eq("cache_key", cacheKey)
+    .maybeSingle();
+
+  if (existing?.storage_path) {
+    const { data: signed } = await params.admin.storage
+      .from("tts-audio")
+      .createSignedUrl(existing.storage_path, SIGNED_URL_TTL_SECONDS);
+    if (signed?.signedUrl) {
+      return {
+        audioUrl: signed.signedUrl,
+        voiceName: params.voiceName,
+        cached: true,
+        cacheKey,
+      };
+    }
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured yet on this deployment.");
+  }
+
+  const ai = new GoogleGenAI({ apiKey });
+  const ttsModel = process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts";
+
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model: ttsModel,
+      contents: [
+        {
+          parts: [
+            {
+              text: `Read the following quietly, warmly, and unhurriedly in a calm liturgical cadence, pausing naturally between paragraphs:\n\n${clipped}`,
+            },
+          ],
+        },
+      ],
+      config: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName: params.voiceName,
+            },
+          },
+        },
+      },
+    }),
+    timeoutMs,
+    "Natural voice timed out"
+  );
+
+  const inlineData =
+    response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+  if (!inlineData?.data) {
+    throw new Error("No audio data returned by Gemini TTS.");
+  }
+
+  const rawBytes = Buffer.from(inlineData.data, "base64");
+  const mimeType = inlineData.mimeType || "audio/L16;rate=24000";
+  const isAlreadyWav = mimeType.toLowerCase().includes("wav");
+  const wavBuffer = isAlreadyWav ? rawBytes : pcmToWavBuffer(rawBytes, 24000, 1, 16);
+
+  const { error: uploadErr } = await params.admin.storage
+    .from("tts-audio")
+    .upload(storagePath, wavBuffer, {
+      contentType: "audio/wav",
+      upsert: true,
+    });
+
+  if (uploadErr) {
+    throw new Error(`Storage upload failed: ${uploadErr.message}`);
+  }
+
+  await params.dbClient.from("tts_audio_cache").upsert({
+    cache_key: cacheKey,
+    storage_path: storagePath,
+    mime_type: "audio/wav",
+    voice_name: params.voiceName,
+  });
+
+  const { data: signed, error: signErr } = await params.admin.storage
+    .from("tts-audio")
+    .createSignedUrl(storagePath, SIGNED_URL_TTL_SECONDS);
+
+  if (signErr || !signed?.signedUrl) {
+    throw new Error("Could not create playback URL for cached audio.");
+  }
+
+  return {
+    audioUrl: signed.signedUrl,
+    voiceName: params.voiceName,
+    cached: false,
+    cacheKey,
+  };
+}
+
+export async function getSerenityPrayerAudioUrl(
+  admin: SupabaseClient,
+  dbClient: SupabaseClient,
+  serenityText: string
+): Promise<string | null> {
+  const { cacheKey } = computeTtsCacheIdentity({
+    dateKey: PERMANENT_TTS_DATE_KEY,
+    cacheKeyPrefix: "serenity_prayer",
+    voiceName: SERENITY_PRAYER_VOICE,
+    text: serenityText,
+    readingTitle: "",
+    isPatristic: false,
+  });
+
+  const { data: existing } = await dbClient
+    .from("tts_audio_cache")
+    .select("storage_path")
+    .eq("cache_key", cacheKey)
+    .maybeSingle();
+
+  if (!existing?.storage_path) return null;
+
+  const { data: signed } = await admin.storage
+    .from("tts-audio")
+    .createSignedUrl(existing.storage_path, SIGNED_URL_TTL_SECONDS);
+
+  return signed?.signedUrl || null;
+}
+
+export async function ensureSerenityPrayerAudio(
+  admin: SupabaseClient,
+  serenityText: string,
+  timeoutMs = 48000
+): Promise<{
+  audioUrl: string;
+  voiceName: string;
+  cached: boolean;
+  cacheKey: string;
+}> {
+  return generateAndCacheTtsAudio({
+    admin,
+    dbClient: admin,
+    dateKey: PERMANENT_TTS_DATE_KEY,
+    cacheKeyPrefix: "serenity_prayer",
+    voiceName: SERENITY_PRAYER_VOICE,
+    text: serenityText,
+    readingTitle: "",
+    isPatristic: false,
+    timeoutMs,
+  });
+}
+
+export async function cleanupExpiredDailyCaches(
+  admin: SupabaseClient,
+  keepFromDateKey: string
+): Promise<{
+  removedAudioFiles: number;
+  removedTtsRows: number;
+  cutoffDate: string;
+}> {
+  let removedAudioFiles = 0;
+  let removedTtsRows = 0;
+
+  const { data: ttsRows } = await admin
+    .from("tts_audio_cache")
+    .select("cache_key, storage_path");
+
+  const expiredRows = (ttsRows || []).filter((row) => {
+    const key = String(row.cache_key || "");
+    if (!/^\d{4}-\d{2}-\d{2}_/.test(key)) return false;
+    return key.slice(0, 10) < keepFromDateKey;
+  });
+
+  if (expiredRows.length > 0) {
+    const paths = expiredRows
+      .map((r) => String(r.storage_path || ""))
+      .filter(Boolean);
+    for (let i = 0; i < paths.length; i += 50) {
+      const chunk = paths.slice(i, i + 50);
+      const { error } = await admin.storage.from("tts-audio").remove(chunk);
+      if (!error) removedAudioFiles += chunk.length;
+    }
+
+    const keys = expiredRows.map((r) => String(r.cache_key));
+    for (let i = 0; i < keys.length; i += 50) {
+      const chunk = keys.slice(i, i + 50);
+      const { error } = await admin
+        .from("tts_audio_cache")
+        .delete()
+        .in("cache_key", chunk);
+      if (!error) removedTtsRows += chunk.length;
+    }
+  }
+
+  // Delete strictly older ephemeral reading, exegesis, and entry angle caches.
+  // Never touches practice_sessions, reflections, daily_reviews, daily_anchors, intentions, or settings.
+  await admin.from("exegesis_cache").delete().lt("date_key", keepFromDateKey);
+  await admin
+    .from("daily_readings_cache")
+    .delete()
+    .lt("date_key", keepFromDateKey);
+
+  return {
+    removedAudioFiles,
+    removedTtsRows,
+    cutoffDate: keepFromDateKey,
+  };
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const runners = Array.from(
+    { length: Math.min(limit, items.length) },
+    async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        await worker(items[index]);
+      }
+    }
+  );
+  await Promise.all(runners);
+}
+
+export interface PreloadStats {
+  dateKey: string;
+  readingsCount: number;
+  exegesisReady: number;
+  exegesisGenerated: number;
+  anglesReady: number;
+  anglesGenerated: number;
+  ttsReady: number;
+  ttsGenerated: number;
+  ttsFailed: number;
+  ttsErrors?: string[];
+  elapsedMs: number;
+}
+
+export async function preloadDateContent(
+  admin: SupabaseClient,
+  dateKey: string,
+  options?: { includeAudio?: boolean; ttsTimeoutMs?: number }
+): Promise<PreloadStats> {
+  const startedAt = Date.now();
+  const includeAudio = options?.includeAudio !== false;
+  const ttsTimeoutMs = options?.ttsTimeoutMs ?? 48000;
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  const { data: settingsRow } = await admin
+    .from("user_profile_settings")
+    .select("*")
+    .limit(1)
+    .maybeSingle();
+
+  const settings: UserProfileSettings | null = settingsRow
+    ? mapSettingsRow(settingsRow)
+    : null;
+  const voiceName = settings?.ttsVoice || "Charon";
+  const exegesisPrompt =
+    settings?.exegesisPrompt ||
+    "You are a thoughtful biblical scholar and spiritual director writing for a personal Christian meditation practice. Provide a clear, accessible exegesis of the provided Scripture passage. Explain the literary and historical context, clarify difficult words, and highlight practical spiritual meaning. Keep readability at Grade 7-9, maintain mainstream Catholic/Christian theological continuity, refer briefly to Church Fathers only if directly helpful, and avoid eccentric or speculative claims. Length: 350-450 words.";
+
+  // 1. Ensure daily_readings_cache is populated for dateKey
+  let readings: ReadingItem[] = [];
+  let saint: SaintOfDay | null = null;
+
+  const { data: cachedReadingRow } = await admin
+    .from("daily_readings_cache")
+    .select("*")
+    .eq("date_key", dateKey)
+    .maybeSingle();
+
+  if (
+    cachedReadingRow &&
+    Array.isArray(cachedReadingRow.readings_json) &&
+    cachedReadingRow.readings_json.length > 0
+  ) {
+    readings = cachedReadingRow.readings_json as ReadingItem[];
+    saint = (cachedReadingRow.saint_json as SaintOfDay | null) || null;
+  } else {
+    const live = await fetchDailyUniversalis(dateKey);
+    readings = live.readings;
+    saint = live.saint;
+
+    await admin.from("daily_readings_cache").upsert({
+      date_key: dateKey,
+      liturgical_title: live.liturgicalTitle,
+      liturgical_meta: live.liturgicalMeta,
+      readings_json: readings,
+      saint_json: saint,
+      fetched_at: new Date().toISOString(),
+    });
+  }
+
+  const finalReadings = isSaturdaySAST(dateKey)
+    ? [
+        ...readings.filter((r) => r.id !== "patristic"),
+        getSaturdayBeautifulReading(dateKey),
+      ]
+    : readings.filter((r) => r.id !== "patristic");
+
+  // 2. Ensure exegesis_markdown + entry_angles_json exist for every reading
+  const { data: existingCacheRows } = await admin
+    .from("exegesis_cache")
+    .select("reading_id, exegesis_markdown, entry_angles_json")
+    .eq("date_key", dateKey);
+
+  const cacheByReading = new Map<
+    string,
+    { exegesis: string | null; angles: EntryAngles | null }
+  >();
+  for (const row of existingCacheRows || []) {
+    cacheByReading.set(row.reading_id, {
+      exegesis: row.exegesis_markdown || null,
+      angles: (row.entry_angles_json as EntryAngles | null) || null,
+    });
+  }
+
+  let exegesisReady = 0;
+  let exegesisGenerated = 0;
+  let anglesReady = 0;
+  let anglesGenerated = 0;
+
+  interface TextTask {
+    reading: ReadingItem;
+    kind: "exegesis" | "angles";
+  }
+  const textTasks: TextTask[] = [];
+
+  for (const r of finalReadings) {
+    const entry = cacheByReading.get(r.id);
+    if (entry?.exegesis) {
+      exegesisReady += 1;
+    } else if (apiKey) {
+      textTasks.push({ reading: r, kind: "exegesis" });
+    }
+    if (entry?.angles) {
+      anglesReady += 1;
+    } else if (apiKey) {
+      textTasks.push({ reading: r, kind: "angles" });
+    }
+  }
+
+  if (textTasks.length > 0 && apiKey) {
+    await runWithConcurrency(textTasks, 4, async (task) => {
+      try {
+        if (task.kind === "exegesis") {
+          const markdown = await generateExegesisText({
+            apiKey,
+            exegesisPrompt,
+            readingTitle: task.reading.title,
+            readingText: task.reading.content,
+            timeoutMs: 18000,
+          });
+          await admin.from("exegesis_cache").upsert(
+            {
+              date_key: dateKey,
+              reading_id: task.reading.id,
+              reading_title: task.reading.title,
+              exegesis_markdown: markdown,
+            },
+            { onConflict: "date_key,reading_id" }
+          );
+          exegesisReady += 1;
+          exegesisGenerated += 1;
+        } else {
+          const angles = await generateEntryAnglesData({
+            apiKey,
+            readingTitle: task.reading.title,
+            readingText: task.reading.content,
+            timeoutMs: 18000,
+          });
+          await admin.from("exegesis_cache").upsert(
+            {
+              date_key: dateKey,
+              reading_id: task.reading.id,
+              reading_title: task.reading.title,
+              entry_angles_json: angles,
+            },
+            { onConflict: "date_key,reading_id" }
+          );
+          anglesReady += 1;
+          anglesGenerated += 1;
+        }
+      } catch {
+        // Leave missing so next preload or on-demand call can retry cleanly.
+      }
+    });
+  }
+
+  // 3. Ensure Natural TTS audio is pre-generated for readings + saint bio
+  let ttsReady = 0;
+  let ttsGenerated = 0;
+  let ttsFailed = 0;
+  const ttsErrors: string[] = [];
+
+  if (includeAudio) {
+    interface AudioTarget {
+      prefix: string;
+      text: string;
+      readingTitle: string;
+      isPatristic: boolean;
+      cacheKey: string;
+    }
+
+    const targets: AudioTarget[] = finalReadings.map((r) => {
+      const id = computeTtsCacheIdentity({
+        dateKey,
+        cacheKeyPrefix: r.id,
+        voiceName,
+        text: r.content,
+        readingTitle: r.title,
+        isPatristic: Boolean(r.isPatristic),
+      });
+      return {
+        prefix: r.id,
+        text: r.content,
+        readingTitle: r.title,
+        isPatristic: Boolean(r.isPatristic),
+        cacheKey: id.cacheKey,
+      };
+    });
+
+    if (saint?.summary) {
+      const saintText = `${saint.title}. ${saint.summary}`;
+      const id = computeTtsCacheIdentity({
+        dateKey,
+        cacheKeyPrefix: "saint_bio",
+        voiceName,
+        text: saintText,
+        readingTitle: "",
+        isPatristic: false,
+      });
+      targets.push({
+        prefix: "saint_bio",
+        text: saintText,
+        readingTitle: "",
+        isPatristic: false,
+        cacheKey: id.cacheKey,
+      });
+    }
+
+    const expectedKeys = targets.map((t) => t.cacheKey);
+    const { data: existingAudio } =
+      expectedKeys.length > 0
+        ? await admin
+            .from("tts_audio_cache")
+            .select("cache_key")
+            .in("cache_key", expectedKeys)
+        : { data: [] };
+
+    const existingSet = new Set(
+      (existingAudio || []).map((row) => String(row.cache_key))
+    );
+    const missingTargets = targets.filter((t) => !existingSet.has(t.cacheKey));
+    ttsReady = targets.length - missingTargets.length;
+
+    if (missingTargets.length > 0 && apiKey) {
+      const remainingMs = Math.max(15000, 54000 - (Date.now() - startedAt));
+      const effectiveTtsTimeout = Math.min(ttsTimeoutMs, remainingMs);
+      await runWithConcurrency(missingTargets, 4, async (target) => {
+        try {
+          const result = await generateAndCacheTtsAudio({
+            admin,
+            dbClient: admin,
+            dateKey,
+            cacheKeyPrefix: target.prefix,
+            voiceName,
+            text: target.text,
+            readingTitle: target.readingTitle,
+            isPatristic: target.isPatristic,
+            timeoutMs: effectiveTtsTimeout,
+          });
+          ttsReady += 1;
+          if (!result.cached) ttsGenerated += 1;
+        } catch (err) {
+          ttsFailed += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          ttsErrors.push(`${target.prefix}: ${msg}`);
+        }
+      });
+    }
+
+    if (settings?.serenityPrayer?.trim() && apiKey) {
+      const serenityIdentity = computeTtsCacheIdentity({
+        dateKey: PERMANENT_TTS_DATE_KEY,
+        cacheKeyPrefix: "serenity_prayer",
+        voiceName: SERENITY_PRAYER_VOICE,
+        text: settings.serenityPrayer,
+        readingTitle: "",
+        isPatristic: false,
+      });
+      const { data: existingSerenity } = await admin
+        .from("tts_audio_cache")
+        .select("cache_key")
+        .eq("cache_key", serenityIdentity.cacheKey)
+        .maybeSingle();
+
+      if (!existingSerenity) {
+        const remainingMs = Math.max(15000, 54000 - (Date.now() - startedAt));
+        const effectiveTtsTimeout = Math.min(ttsTimeoutMs, remainingMs);
+        try {
+          await ensureSerenityPrayerAudio(
+            admin,
+            settings.serenityPrayer,
+            effectiveTtsTimeout
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ttsErrors.push(`serenity_prayer: ${msg}`);
+        }
+      }
+    }
+  }
+
+  return {
+    dateKey,
+    readingsCount: finalReadings.length,
+    exegesisReady,
+    exegesisGenerated,
+    anglesReady,
+    anglesGenerated,
+    ttsReady,
+    ttsGenerated,
+    ttsFailed,
+    ...(ttsErrors.length > 0 ? { ttsErrors } : {}),
+    elapsedMs: Date.now() - startedAt,
+  };
+}

@@ -1,0 +1,38 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js build
+.next/
+out/
+build/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+
+# Private personal migration exports (NEVER commit personal reflections!)
+migration-data/
+
+# Android build artifacts
+android-companion/.gradle/
+android-companion/build/
+android-companion/app/build/
+android-companion/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Misc
+.DS_Store
+*.log
+*.tsbuildinfo
+next-env.d.ts
+
+.vercel
+.env*
+
+_tmp_*
