@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { GoogleGenAI, Type } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { isSaturdaySAST } from "./sast";
+import { addDaysToDateKey, isSaturdaySAST } from "./sast";
 import { getSaturdayBeautifulReading } from "./saturday-readings";
 import { fetchDailyUniversalis } from "./universalis";
 import { pcmToWavBuffer } from "./pcm-to-wav";
@@ -74,6 +74,46 @@ export function withTimeout<T>(
   return Promise.race([promise, timeoutPromise]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+}
+
+export function isQuotaExhaustedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /429|RESOURCE_EXHAUSTED|quota|GenerateRequestsPerDay/i.test(msg);
+}
+
+export function isTransientGeminiError(err: unknown): boolean {
+  if (isQuotaExhaustedError(err)) return false;
+  if (err instanceof TimeoutError) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /503|500|502|504|UNAVAILABLE|overloaded|timed out|ECONNRESET|ETIMEDOUT|fetch failed/i.test(
+    msg
+  );
+}
+
+export function resolveOvernightPreloadDateKey(
+  dateKey: string,
+  sastHour: number
+): string {
+  return sastHour >= 17 ? addDaysToDateKey(dateKey, 1) : dateKey;
+}
+
+async function withTransientRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 1,
+  delayMs = 1500
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientGeminiError(err)) {
+        throw err;
+      }
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 export async function generateExegesisText(params: {
@@ -433,6 +473,8 @@ export interface PreloadStats {
   ttsReady: number;
   ttsGenerated: number;
   ttsFailed: number;
+  ttsRemaining: number;
+  ttsQuotaExhausted?: boolean;
   ttsErrors?: string[];
   elapsedMs: number;
 }
@@ -440,11 +482,18 @@ export interface PreloadStats {
 export async function preloadDateContent(
   admin: SupabaseClient,
   dateKey: string,
-  options?: { includeAudio?: boolean; ttsTimeoutMs?: number }
+  options?: {
+    includeAudio?: boolean;
+    ttsTimeoutMs?: number;
+    maxTtsPerRun?: number;
+    minRemainingMsForTts?: number;
+  }
 ): Promise<PreloadStats> {
   const startedAt = Date.now();
   const includeAudio = options?.includeAudio !== false;
   const ttsTimeoutMs = options?.ttsTimeoutMs ?? 48000;
+  const maxTtsPerRun = options?.maxTtsPerRun ?? 2;
+  const minRemainingMsForTts = options?.minRemainingMsForTts ?? 20000;
   const apiKey = process.env.GEMINI_API_KEY;
 
   const { data: settingsRow } = await admin
@@ -543,16 +592,21 @@ export async function preloadDateContent(
   }
 
   if (textTasks.length > 0 && apiKey) {
-    await runWithConcurrency(textTasks, 4, async (task) => {
+    await runWithConcurrency(textTasks, 2, async (task) => {
       try {
         if (task.kind === "exegesis") {
-          const markdown = await generateExegesisText({
-            apiKey,
-            exegesisPrompt,
-            readingTitle: task.reading.title,
-            readingText: task.reading.content,
-            timeoutMs: 18000,
-          });
+          const markdown = await withTransientRetry(
+            () =>
+              generateExegesisText({
+                apiKey,
+                exegesisPrompt,
+                readingTitle: task.reading.title,
+                readingText: task.reading.content,
+                timeoutMs: 18000,
+              }),
+            1,
+            1500
+          );
           await admin.from("exegesis_cache").upsert(
             {
               date_key: dateKey,
@@ -565,12 +619,17 @@ export async function preloadDateContent(
           exegesisReady += 1;
           exegesisGenerated += 1;
         } else {
-          const angles = await generateEntryAnglesData({
-            apiKey,
-            readingTitle: task.reading.title,
-            readingText: task.reading.content,
-            timeoutMs: 18000,
-          });
+          const angles = await withTransientRetry(
+            () =>
+              generateEntryAnglesData({
+                apiKey,
+                readingTitle: task.reading.title,
+                readingText: task.reading.content,
+                timeoutMs: 18000,
+              }),
+            1,
+            1500
+          );
           await admin.from("exegesis_cache").upsert(
             {
               date_key: dateKey,
@@ -593,6 +652,9 @@ export async function preloadDateContent(
   let ttsReady = 0;
   let ttsGenerated = 0;
   let ttsFailed = 0;
+  let ttsRemaining = 0;
+  let quotaExhausted = false;
+  let ttsAttempts = 0;
   const ttsErrors: string[] = [];
 
   if (includeAudio) {
@@ -656,33 +718,52 @@ export async function preloadDateContent(
     const missingTargets = targets.filter((t) => !existingSet.has(t.cacheKey));
     ttsReady = targets.length - missingTargets.length;
 
-    if (missingTargets.length > 0 && apiKey) {
-      const remainingMs = Math.max(15000, 54000 - (Date.now() - startedAt));
+    const remainingMs = 54000 - (Date.now() - startedAt);
+    if (
+      missingTargets.length > 0 &&
+      apiKey &&
+      remainingMs >= minRemainingMsForTts
+    ) {
+      const batch = missingTargets.slice(0, Math.max(0, maxTtsPerRun));
       const effectiveTtsTimeout = Math.min(ttsTimeoutMs, remainingMs);
-      await runWithConcurrency(missingTargets, 4, async (target) => {
-        try {
-          const result = await generateAndCacheTtsAudio({
-            admin,
-            dbClient: admin,
-            dateKey,
-            cacheKeyPrefix: target.prefix,
-            voiceName,
-            text: target.text,
-            readingTitle: target.readingTitle,
-            isPatristic: target.isPatristic,
-            timeoutMs: effectiveTtsTimeout,
-          });
-          ttsReady += 1;
-          if (!result.cached) ttsGenerated += 1;
-        } catch (err) {
-          ttsFailed += 1;
-          const msg = err instanceof Error ? err.message : String(err);
-          ttsErrors.push(`${target.prefix}: ${msg}`);
+      await runWithConcurrency(
+        batch,
+        Math.min(2, batch.length),
+        async (target) => {
+          if (quotaExhausted) return;
+          ttsAttempts += 1;
+          try {
+            const result = await generateAndCacheTtsAudio({
+              admin,
+              dbClient: admin,
+              dateKey,
+              cacheKeyPrefix: target.prefix,
+              voiceName,
+              text: target.text,
+              readingTitle: target.readingTitle,
+              isPatristic: target.isPatristic,
+              timeoutMs: effectiveTtsTimeout,
+            });
+            ttsReady += 1;
+            if (!result.cached) ttsGenerated += 1;
+          } catch (err) {
+            if (isQuotaExhaustedError(err)) {
+              quotaExhausted = true;
+            }
+            ttsFailed += 1;
+            const msg = err instanceof Error ? err.message : String(err);
+            ttsErrors.push(`${target.prefix}: ${msg}`);
+          }
         }
-      });
+      );
     }
 
-    if (settings?.serenityPrayer?.trim() && apiKey) {
+    if (
+      settings?.serenityPrayer?.trim() &&
+      apiKey &&
+      !quotaExhausted &&
+      ttsAttempts < maxTtsPerRun
+    ) {
       const serenityIdentity = computeTtsCacheIdentity({
         dateKey: PERMANENT_TTS_DATE_KEY,
         cacheKeyPrefix: "serenity_prayer",
@@ -697,9 +778,10 @@ export async function preloadDateContent(
         .eq("cache_key", serenityIdentity.cacheKey)
         .maybeSingle();
 
-      if (!existingSerenity) {
-        const remainingMs = Math.max(15000, 54000 - (Date.now() - startedAt));
-        const effectiveTtsTimeout = Math.min(ttsTimeoutMs, remainingMs);
+      const remainingForSerenity = 54000 - (Date.now() - startedAt);
+      if (!existingSerenity && remainingForSerenity >= minRemainingMsForTts) {
+        const effectiveTtsTimeout = Math.min(ttsTimeoutMs, remainingForSerenity);
+        ttsAttempts += 1;
         try {
           await ensureSerenityPrayerAudio(
             admin,
@@ -707,11 +789,16 @@ export async function preloadDateContent(
             effectiveTtsTimeout
           );
         } catch (err) {
+          if (isQuotaExhaustedError(err)) {
+            quotaExhausted = true;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           ttsErrors.push(`serenity_prayer: ${msg}`);
         }
       }
     }
+
+    ttsRemaining = Math.max(0, targets.length - ttsReady);
   }
 
   return {
@@ -724,6 +811,8 @@ export async function preloadDateContent(
     ttsReady,
     ttsGenerated,
     ttsFailed,
+    ttsRemaining,
+    ...(quotaExhausted ? { ttsQuotaExhausted: true } : {}),
     ...(ttsErrors.length > 0 ? { ttsErrors } : {}),
     elapsedMs: Date.now() - startedAt,
   };

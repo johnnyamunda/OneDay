@@ -149,8 +149,20 @@ export default function SettingsPage() {
       exegesisReady: number;
       anglesReady: number;
       ttsReady: number;
-    }) =>
-      `${r.dateKey}: ${r.readingsCount} readings, ${r.exegesisReady} context, ${r.anglesReady} angles, ${r.ttsReady} voices ready`;
+      ttsRemaining?: number;
+      ttsQuotaExhausted?: boolean;
+    }) => {
+      const parts = [
+        `${r.dateKey}: ${r.readingsCount} readings, ${r.exegesisReady} context, ${r.anglesReady} angles, ${r.ttsReady} voices ready`,
+      ];
+      if (r.ttsRemaining && r.ttsRemaining > 0) {
+        parts.push(`${r.ttsRemaining} queued`);
+      }
+      if (r.ttsQuotaExhausted) {
+        parts.push("daily voice quota reached");
+      }
+      return parts.join(", ");
+    };
 
     try {
       setPreloadStatus("Preparing today (readings, context, angles, voices)...");
@@ -326,6 +338,7 @@ export default function SettingsPage() {
               compact
               preferredVoice={settings.ttsVoice}
               preferredSpeed={settings.ttsSpeed}
+              allowLiveFetch
             />
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -412,7 +425,7 @@ export default function SettingsPage() {
             Morning preload
           </h2>
           <p className="text-xs text-[var(--muted)]">
-            Every evening at 20:00 SAST, OneDay clears yesterday&apos;s temporary cache and preloads tomorrow&apos;s readings, context, entry angles, and natural voices so 3 AM starts instantly.
+            Overnight between 20:00 and 01:00 SAST, OneDay clears yesterday&apos;s temporary cache and preloads tomorrow&apos;s readings, context, entry angles, and natural voices in gentle passes so 3 AM starts instantly. If a voice isn&apos;t cached by 3 AM, Read aloud switches straight to your device voice.
           </p>
           <div className="flex flex-col gap-2">
             <button

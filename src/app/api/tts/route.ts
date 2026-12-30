@@ -10,7 +10,7 @@ import {
 } from "@/lib/daily-preload";
 
 export const runtime = "nodejs";
-export const maxDuration = 25;
+export const maxDuration = 30;
 
 export async function POST(request: Request) {
   const auth = await requireOwner();
@@ -45,7 +45,7 @@ export async function POST(request: Request) {
       text: rawText,
       readingTitle: body.readingTitle || "",
       isPatristic: Boolean(body.isPatristic),
-      timeoutMs: 10000,
+      timeoutMs: 25000,
     });
 
     return NextResponse.json({

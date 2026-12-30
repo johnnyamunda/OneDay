@@ -7,6 +7,18 @@
     {
       "path": "/api/cron/nudges",
       "schedule": "0 18 * * *"
+    },
+    {
+      "path": "/api/cron/preload",
+      "schedule": "0 19 * * *"
+    },
+    {
+      "path": "/api/cron/preload",
+      "schedule": "0 21 * * *"
+    },
+    {
+      "path": "/api/cron/preload",
+      "schedule": "0 23 * * *"
     }
   ]
 }

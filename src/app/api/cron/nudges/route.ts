@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
 import webpush from "web-push";
 import { createAdminSupabaseClient } from "@/lib/supabase/admin";
-import { addDaysToDateKey, getDateKeySAST, getSASTHour } from "@/lib/sast";
+import { getDateKeySAST, getSASTHour } from "@/lib/sast";
 import {
   cleanupExpiredDailyCaches,
   preloadDateContent,
+  resolveOvernightPreloadDateKey,
 } from "@/lib/daily-preload";
 
 export const runtime = "nodejs";
@@ -162,15 +163,16 @@ export async function GET(request: Request) {
     cleanup = { error: err instanceof Error ? err.message : String(err) };
   }
 
-  // 3. Preload: evening cron warms TOMORROW for 3 AM; midday cron ensures TODAY is complete
-  const preloadTargetDate =
-    currentHour >= 17 ? addDaysToDateKey(dateKey, 1) : dateKey;
+  // 3. Preload: evening cron warms TOMORROW text + first 2 voice clips;
+  // midday cron ensures TODAY text is present without spending TTS quota.
+  const isEveningWindow = currentHour >= 17;
+  const preloadTargetDate = resolveOvernightPreloadDateKey(dateKey, currentHour);
   let preload: Record<string, unknown> = {};
   try {
-    preload = (await preloadDateContent(admin, preloadTargetDate)) as unknown as Record<
-      string,
-      unknown
-    >;
+    preload = (await preloadDateContent(admin, preloadTargetDate, {
+      includeAudio: isEveningWindow,
+      maxTtsPerRun: 2,
+    })) as unknown as Record<string, unknown>;
   } catch (err) {
     preload = {
       dateKey: preloadTargetDate,

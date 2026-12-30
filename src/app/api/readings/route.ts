@@ -171,10 +171,9 @@ export async function GET(request: Request) {
       }
     }
 
-    const needsPreload =
-      finalReadings.some(
-        (r) => !exegeses[r.id] || !entryAngles[r.id] || !ttsUrls[r.id]
-      ) || Boolean(saint?.summary && !ttsUrls["saint_bio"]);
+    const needsPreload = finalReadings.some(
+      (r) => !exegeses[r.id] || !entryAngles[r.id]
+    );
 
     const payload: DailyReadingsResponse = {
       dateKey,

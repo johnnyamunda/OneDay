@@ -5,7 +5,7 @@ import { Pause, Play, Square, Volume2, Loader2 } from "lucide-react";
 import { sanitizeForSpeech } from "@/lib/text-formatter";
 
 const SPEEDS = [0.85, 0.95, 1.0, 1.1];
-const TTS_FETCH_TIMEOUT_MS = 11500;
+const TTS_FETCH_TIMEOUT_MS = 28000;
 
 function pickBestEnglishVoice(): SpeechSynthesisVoice | null {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) {
@@ -43,6 +43,7 @@ export function VoicePlayer({
   preferredSpeed = 0.95,
   preloadedAudioUrl = null,
   permanent = false,
+  allowLiveFetch = false,
 }: {
   text: string;
   cacheKeyPrefix: string;
@@ -54,6 +55,7 @@ export function VoicePlayer({
   preferredSpeed?: number;
   preloadedAudioUrl?: string | null;
   permanent?: boolean;
+  allowLiveFetch?: boolean;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [status, setStatus] = useState<
@@ -168,8 +170,19 @@ export function VoicePlayer({
         }
         return;
       } catch {
+        if (!allowLiveFetch) {
+          setErrorNote("Cached voice could not play — using device voice.");
+          playBrowserFallback();
+          return;
+        }
         // Fall through to fresh fetch/fallback if signed URL expired
       }
+    }
+
+    if (!allowLiveFetch) {
+      setErrorNote("Natural voice not ready — using device voice.");
+      playBrowserFallback();
+      return;
     }
 
     setStatus("loading");

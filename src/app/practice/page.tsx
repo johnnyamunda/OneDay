@@ -84,7 +84,7 @@ export default function PracticePage() {
           fetch("/api/preload", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ target: "today" }),
+            body: JSON.stringify({ target: "today", includeAudio: false }),
           })
             .then((r) => (r.ok ? fetch("/api/readings") : null))
             .then((r) => (r && r.ok ? r.json() : null))

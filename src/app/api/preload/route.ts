@@ -16,8 +16,15 @@ export async function POST(request: Request) {
 
   const body = (await request.json().catch(() => ({}))) as {
     target?: "today" | "tomorrow" | "both";
+    includeAudio?: boolean;
+    maxTtsPerRun?: number;
   };
   const target = body.target || "today";
+  const includeAudio = body.includeAudio !== false;
+  const maxTtsPerRun =
+    typeof body.maxTtsPerRun === "number"
+      ? Math.max(1, Math.min(3, Math.floor(body.maxTtsPerRun)))
+      : 2;
   const todayKey = getDateKeySAST();
   const tomorrowKey = addDaysToDateKey(todayKey, 1);
   const admin = createAdminSupabaseClient();
@@ -27,10 +34,20 @@ export async function POST(request: Request) {
     const results = [];
 
     if (target === "today" || target === "both") {
-      results.push(await preloadDateContent(admin, todayKey));
+      results.push(
+        await preloadDateContent(admin, todayKey, {
+          includeAudio,
+          maxTtsPerRun,
+        })
+      );
     }
     if (target === "tomorrow" || target === "both") {
-      results.push(await preloadDateContent(admin, tomorrowKey));
+      results.push(
+        await preloadDateContent(admin, tomorrowKey, {
+          includeAudio,
+          maxTtsPerRun,
+        })
+      );
     }
 
     return NextResponse.json({

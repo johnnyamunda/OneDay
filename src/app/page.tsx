@@ -51,7 +51,7 @@ export default function TodayPage() {
               fetch("/api/preload", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ target: "today" }),
+                body: JSON.stringify({ target: "today", includeAudio: false }),
               })
                 .then((res) => (res.ok ? fetch("/api/readings") : null))
                 .then((refRes) => (refRes && refRes.ok ? refRes.json() : null))

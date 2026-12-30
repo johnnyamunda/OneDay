@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   computeTtsCacheIdentity,
+  isQuotaExhaustedError,
+  isTransientGeminiError,
   PERMANENT_TTS_DATE_KEY,
+  resolveOvernightPreloadDateKey,
   SERENITY_PRAYER_VOICE,
   TimeoutError,
   withTimeout,
@@ -105,5 +108,65 @@ describe("DEFAULT_PRAYERS.serenity", () => {
       "supremely happy with You forever in the next"
     );
     expect(DEFAULT_PRAYERS.serenity).toContain("Amen.");
+  });
+});
+
+describe("isQuotaExhaustedError", () => {
+  it("matches daily/rate quota failures", () => {
+    expect(isQuotaExhaustedError(new Error("HTTP 429 Too Many Requests"))).toBe(
+      true
+    );
+    expect(isQuotaExhaustedError(new Error("RESOURCE_EXHAUSTED"))).toBe(true);
+    expect(
+      isQuotaExhaustedError(
+        new Error("GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+      )
+    ).toBe(true);
+    expect(isQuotaExhaustedError(new Error("quota exceeded"))).toBe(true);
+  });
+
+  it("ignores unrelated transient errors", () => {
+    expect(isQuotaExhaustedError(new Error("503 Service Unavailable"))).toBe(
+      false
+    );
+    expect(isQuotaExhaustedError(new TimeoutError("Timed out", 15000))).toBe(
+      false
+    );
+  });
+});
+
+describe("isTransientGeminiError", () => {
+  it("returns true for timeouts and temporary server/network errors", () => {
+    expect(isTransientGeminiError(new TimeoutError("Timed out", 15000))).toBe(
+      true
+    );
+    expect(isTransientGeminiError(new Error("503 UNAVAILABLE"))).toBe(true);
+    expect(isTransientGeminiError(new Error("Model overloaded"))).toBe(true);
+    expect(isTransientGeminiError(new Error("fetch failed"))).toBe(true);
+    expect(isTransientGeminiError(new Error("ECONNRESET"))).toBe(true);
+  });
+
+  it("returns false for quota errors and non-transient failures", () => {
+    expect(isTransientGeminiError(new Error("429 RESOURCE_EXHAUSTED"))).toBe(
+      false
+    );
+    expect(isTransientGeminiError(new Error("Invalid API key"))).toBe(false);
+    expect(isTransientGeminiError(new Error("Empty response from Gemini."))).toBe(
+      false
+    );
+  });
+});
+
+describe("resolveOvernightPreloadDateKey", () => {
+  it("targets tomorrow in evening SAST hours (20, 21, 23)", () => {
+    expect(resolveOvernightPreloadDateKey("2026-12-30", 20)).toBe("2026-12-31");
+    expect(resolveOvernightPreloadDateKey("2026-12-30", 21)).toBe("2026-12-31");
+    expect(resolveOvernightPreloadDateKey("2026-12-30", 23)).toBe("2026-12-31");
+  });
+
+  it("targets same calendar day after midnight and midday (0, 1, 13)", () => {
+    expect(resolveOvernightPreloadDateKey("2026-12-31", 0)).toBe("2026-12-31");
+    expect(resolveOvernightPreloadDateKey("2026-12-31", 1)).toBe("2026-12-31");
+    expect(resolveOvernightPreloadDateKey("2026-12-31", 13)).toBe("2026-12-31");
   });
 });
