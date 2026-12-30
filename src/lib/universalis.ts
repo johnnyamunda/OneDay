@@ -100,7 +100,13 @@ export function parseUniversalisMassHtml(
     psalmRefrain = "";
   };
 
-  const children = container.children().toArray();
+  const readingRoot =
+    container.children("table.each").length > 0
+      ? container
+      : container.children("div.firstblock").first().length > 0
+        ? container.children("div.firstblock").first()
+        : container;
+  const children = readingRoot.children().toArray();
   for (const el of children) {
     const node = $(el);
     const tag = (el.tagName || "").toLowerCase();
@@ -203,21 +209,32 @@ export function parseUniversalisTodayHtml(
   if (!container.length) return null;
 
   const h4s = container.find("h4").toArray();
-  let chosenHeading: cheerio.Cheerio<any> | null = null;
+  const saintPattern =
+    /saint|st[\s.]|blessed|feast|memorial|martyr|solemnity|virgin|bishop|pope|apostle/i;
+  let primarySaintHeading: cheerio.Cheerio<any> | null = null;
+  let secondarySaintHeading: cheerio.Cheerio<any> | null = null;
+  let fallbackHeading: cheerio.Cheerio<any> | null = null;
 
-  // Prefer Saint / author heading, else first devotional reflection heading (skipping liturgical colour).
   for (const el of h4s) {
     const text = cleanText($(el).text());
-    if (/liturgical colou?r/i.test(text)) continue;
-    if (/saint|st\s|blessed|feast|memorial/i.test(text)) {
-      chosenHeading = $(el);
-      break;
+    if (/liturgical colou?r/i.test(text) || text.length <= 2) continue;
+    const isSecondReadingAuthor = /^Second Reading:/i.test(text);
+    if (saintPattern.test(text)) {
+      if (!isSecondReadingAuthor && !primarySaintHeading) {
+        primarySaintHeading = $(el);
+        break;
+      }
+      if (!secondarySaintHeading) {
+        secondarySaintHeading = $(el);
+      }
     }
-    if (!chosenHeading && text.length > 2) {
-      chosenHeading = $(el);
+    if (!fallbackHeading) {
+      fallbackHeading = $(el);
     }
   }
 
+  const chosenHeading =
+    primarySaintHeading || secondarySaintHeading || fallbackHeading;
   if (!chosenHeading) return null;
 
   const title = cleanText(chosenHeading.text())
@@ -226,7 +243,7 @@ export function parseUniversalisTodayHtml(
 
   const summaryParts: string[] = [];
   let cursor = chosenHeading.next();
-  while (cursor.length && !cursor.is("hr") && !cursor.is("h2")) {
+  while (cursor.length && !cursor.is("hr") && !cursor.is("h2") && !cursor.is("h4")) {
     const cls = cursor.attr("class") || "";
     if (cursor.is("div") && /\b(p|pi)\b/.test(cls)) {
       const txt = cleanText(cursor.text());
@@ -246,6 +263,56 @@ export function parseUniversalisTodayHtml(
 }
 
 /**
+ * Fetches today.htm sequentially with one short retry and parses the Saint of the Day.
+ */
+export async function fetchUniversalisSaint(
+  dateKey: string
+): Promise<SaintOfDay | null> {
+  const compact = toCompactDateKey(dateKey);
+  const todayUrl = `${UNIVERSALIS_BASE}/${compact}/today.htm`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const todayRes = await fetch(todayUrl, {
+        headers: FETCH_HEADERS,
+        cache: "no-store",
+      });
+      if (!todayRes.ok) {
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
+        }
+        console.warn(
+          `[universalis] today.htm failed for ${dateKey}: HTTP ${todayRes.status}`
+        );
+        return null;
+      }
+      const todayHtml = await todayRes.text();
+      const parsed = parseUniversalisTodayHtml(todayHtml, dateKey);
+      if (!parsed) {
+        console.warn(
+          `[universalis] today.htm parsed null for ${dateKey} (len=${todayHtml.length})`
+        );
+      }
+      return parsed;
+    } catch (err) {
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        continue;
+      }
+      console.warn(
+        `[universalis] today.htm failed for ${dateKey}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      return null;
+    }
+  }
+
+  return null;
+}
+
+/**
  * Fetches live South African Mass readings and Saint of the Day strictly for the given SAST dateKey.
  */
 export async function fetchDailyUniversalis(dateKey: string): Promise<{
@@ -256,12 +323,11 @@ export async function fetchDailyUniversalis(dateKey: string): Promise<{
 }> {
   const compact = toCompactDateKey(dateKey);
   const massUrl = `${UNIVERSALIS_BASE}/${compact}/mass.htm`;
-  const todayUrl = `${UNIVERSALIS_BASE}/${compact}/today.htm`;
 
-  const [massRes, todayRes] = await Promise.all([
-    fetch(massUrl, { headers: FETCH_HEADERS, cache: "no-store" }),
-    fetch(todayUrl, { headers: FETCH_HEADERS, cache: "no-store" }).catch(() => null),
-  ]);
+  const massRes = await fetch(massUrl, {
+    headers: FETCH_HEADERS,
+    cache: "no-store",
+  });
 
   if (!massRes.ok) {
     throw new Error(`Universalis Mass readings returned HTTP ${massRes.status}`);
@@ -274,15 +340,9 @@ export async function fetchDailyUniversalis(dateKey: string): Promise<{
     throw new Error("Universalis page loaded but no readings could be parsed.");
   }
 
-  let saint: SaintOfDay | null = null;
-  if (todayRes && todayRes.ok) {
-    try {
-      const todayHtml = await todayRes.text();
-      saint = parseUniversalisTodayHtml(todayHtml, dateKey);
-    } catch {
-      saint = null;
-    }
-  }
+  // Wait briefly before fetching today.htm so Universalis doesn't drop concurrent requests.
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  const saint = await fetchUniversalisSaint(dateKey);
 
   return {
     liturgicalTitle: parsedMass.liturgicalTitle,

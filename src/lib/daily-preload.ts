@@ -3,7 +3,7 @@ import { GoogleGenAI, Type } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { addDaysToDateKey, isSaturdaySAST } from "./sast";
 import { getSaturdayBeautifulReading } from "./saturday-readings";
-import { fetchDailyUniversalis } from "./universalis";
+import { fetchDailyUniversalis, fetchUniversalisSaint } from "./universalis";
 import { pcmToWavBuffer } from "./pcm-to-wav";
 import { sanitizeForSpeech } from "./text-formatter";
 import { mapSettingsRow } from "./settings-service";
@@ -527,6 +527,20 @@ export async function preloadDateContent(
   ) {
     readings = cachedReadingRow.readings_json as ReadingItem[];
     saint = (cachedReadingRow.saint_json as SaintOfDay | null) || null;
+    if (!saint) {
+      try {
+        const healedSaint = await fetchUniversalisSaint(dateKey);
+        if (healedSaint) {
+          saint = healedSaint;
+          await admin
+            .from("daily_readings_cache")
+            .update({ saint_json: saint })
+            .eq("date_key", dateKey);
+        }
+      } catch {
+        // Leave saint null so the next preload pass can retry cleanly.
+      }
+    }
   } else {
     const live = await fetchDailyUniversalis(dateKey);
     readings = live.readings;
