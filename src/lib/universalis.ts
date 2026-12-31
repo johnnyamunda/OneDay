@@ -263,18 +263,24 @@ export function parseUniversalisTodayHtml(
 }
 
 /**
- * Fetches today.htm sequentially with one short retry and parses the Saint of the Day.
+ * Fetches today.htm sequentially with one short retry and returns both the parsed
+ * Saint of the Day and a diagnostic string when unavailable.
  */
-export async function fetchUniversalisSaint(
+export async function fetchUniversalisSaintWithDiag(
   dateKey: string
-): Promise<SaintOfDay | null> {
+): Promise<{ saint: SaintOfDay | null; diagnostic?: string }> {
   const compact = toCompactDateKey(dateKey);
   const todayUrl = `${UNIVERSALIS_BASE}/${compact}/today.htm`;
+  const headers = {
+    ...FETCH_HEADERS,
+    Referer: `${UNIVERSALIS_BASE}/${compact}/mass.htm`,
+    Cookie: "Calendar=africa.safrica",
+  };
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const todayRes = await fetch(todayUrl, {
-        headers: FETCH_HEADERS,
+        headers,
         cache: "no-store",
       });
       if (!todayRes.ok) {
@@ -282,34 +288,42 @@ export async function fetchUniversalisSaint(
           await new Promise((resolve) => setTimeout(resolve, 600));
           continue;
         }
-        console.warn(
-          `[universalis] today.htm failed for ${dateKey}: HTTP ${todayRes.status}`
-        );
-        return null;
+        const diagnostic = `HTTP ${todayRes.status}`;
+        console.warn(`[universalis] today.htm failed for ${dateKey}: ${diagnostic}`);
+        return { saint: null, diagnostic };
       }
       const todayHtml = await todayRes.text();
       const parsed = parseUniversalisTodayHtml(todayHtml, dateKey);
       if (!parsed) {
-        console.warn(
-          `[universalis] today.htm parsed null for ${dateKey} (len=${todayHtml.length})`
-        );
+        const snippet = todayHtml.slice(0, 140).replace(/\s+/g, " ");
+        const diagnostic = `HTTP 200 parsed null (len=${todayHtml.length}, hasInner=${todayHtml.includes(
+          "innertexst"
+        )}, snippet=${snippet})`;
+        console.warn(`[universalis] today.htm ${diagnostic} for ${dateKey}`);
+        return { saint: null, diagnostic };
       }
-      return parsed;
+      return { saint: parsed };
     } catch (err) {
       if (attempt === 0) {
         await new Promise((resolve) => setTimeout(resolve, 600));
         continue;
       }
-      console.warn(
-        `[universalis] today.htm failed for ${dateKey}: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-      return null;
+      const diagnostic = err instanceof Error ? err.message : String(err);
+      console.warn(`[universalis] today.htm failed for ${dateKey}: ${diagnostic}`);
+      return { saint: null, diagnostic };
     }
   }
 
-  return null;
+  return { saint: null, diagnostic: "Exhausted retries" };
+}
+
+/**
+ * Fetches today.htm sequentially with one short retry and parses the Saint of the Day.
+ */
+export async function fetchUniversalisSaint(
+  dateKey: string
+): Promise<SaintOfDay | null> {
+  return (await fetchUniversalisSaintWithDiag(dateKey)).saint;
 }
 
 /**

@@ -1,10 +1,17 @@
 import crypto from "crypto";
 import { GoogleGenAI, Type } from "@google/genai";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { addDaysToDateKey, isSaturdaySAST } from "./sast";
+import {
+  addDaysToDateKey,
+  isSaturdaySAST,
+  toCompactDateKey,
+} from "./sast";
 import { getSaturdayBeautifulReading } from "./saturday-readings";
-import { fetchDailyUniversalis, fetchUniversalisSaint } from "./universalis";
-import { pcmToWavBuffer } from "./pcm-to-wav";
+import {
+  fetchDailyUniversalis,
+  fetchUniversalisSaintWithDiag,
+} from "./universalis";
+import { pcmToWavBuffer, validateWavSpeechIntegrity } from "./pcm-to-wav";
 import { sanitizeForSpeech } from "./text-formatter";
 import { mapSettingsRow } from "./settings-service";
 import type {
@@ -209,6 +216,75 @@ export async function generateEntryAnglesData(params: {
   return parsed;
 }
 
+export async function generateFallbackSaintOfDay(params: {
+  apiKey: string;
+  dateKey: string;
+  liturgicalTitle: string;
+  liturgicalMeta?: string;
+  timeoutMs?: number;
+}): Promise<SaintOfDay | null> {
+  const timeoutMs = params.timeoutMs ?? 15000;
+  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
+
+  const prompt = [
+    "You are providing a brief, accurate Catholic liturgical note for the Saint, Memorial, or Feast observed on this exact calendar date in the Southern African / General Roman Calendar.",
+    `Date: ${params.dateKey}`,
+    `Liturgical day: ${params.liturgicalTitle}`,
+    params.liturgicalMeta ? `Liturgical details: ${params.liturgicalMeta}` : "",
+    "Examples: 31 December = Pope St Silvester I; 1 January = Mary, the Holy Mother of God; 2 January = Sts Basil the Great and Gregory Nazianzen.",
+    "Write a calm, accurate, mainstream Catholic biography or feast note of 85-135 words in plain South African English.",
+    "Do not invent facts. If no saint, memorial, or feast is observed on this date, set hasSaint to false and leave title and summary empty.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        temperature: 0.25,
+        maxOutputTokens: 350,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            hasSaint: { type: Type.BOOLEAN },
+            title: { type: Type.STRING },
+            summary: { type: Type.STRING },
+          },
+          required: ["hasSaint", "title", "summary"],
+        },
+      },
+    }),
+    timeoutMs,
+    "Saint fallback timed out"
+  );
+
+  const parsed = JSON.parse(response.text || "{}") as {
+    hasSaint?: boolean;
+    title?: string;
+    summary?: string;
+  };
+  if (
+    !parsed.hasSaint ||
+    !parsed.title?.trim() ||
+    !parsed.summary?.trim() ||
+    parsed.summary.trim().length < 30
+  ) {
+    return null;
+  }
+
+  return {
+    title: parsed.title.trim(),
+    summary: parsed.summary.trim(),
+    sourceUrl: `https://universalis.com/africa.safrica/${toCompactDateKey(
+      params.dateKey
+    )}/today.htm`,
+  };
+}
+
 export async function generateAndCacheTtsAudio(params: {
   admin: SupabaseClient;
   dbClient: SupabaseClient;
@@ -262,7 +338,7 @@ export async function generateAndCacheTtsAudio(params: {
   }
 
   const ai = new GoogleGenAI({ apiKey });
-  const ttsModel = process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts";
+  const ttsModel = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
 
   const response = await withTimeout(
     ai.models.generateContent({
@@ -271,7 +347,7 @@ export async function generateAndCacheTtsAudio(params: {
         {
           parts: [
             {
-              text: `Read the following quietly, warmly, and unhurriedly in a calm liturgical cadence, pausing naturally between paragraphs:\n\n${clipped}`,
+              text: `Read the following quietly, warmly, and unhurriedly in a calm liturgical cadence:\n\n${clipped}`,
             },
           ],
         },
@@ -297,10 +373,22 @@ export async function generateAndCacheTtsAudio(params: {
     throw new Error("No audio data returned by Gemini TTS.");
   }
 
+  const finishReason = response.candidates?.[0]?.finishReason;
   const rawBytes = Buffer.from(inlineData.data, "base64");
   const mimeType = inlineData.mimeType || "audio/L16;rate=24000";
   const isAlreadyWav = mimeType.toLowerCase().includes("wav");
   const wavBuffer = isAlreadyWav ? rawBytes : pcmToWavBuffer(rawBytes, 24000, 1, 16);
+
+  const integrity = validateWavSpeechIntegrity(wavBuffer);
+  if (!integrity.ok) {
+    const finishNote =
+      finishReason && finishReason !== "STOP"
+        ? `, finishReason=${finishReason}`
+        : "";
+    throw new Error(
+      `Generated audio failed integrity check: ${integrity.reason} (${integrity.trailingSilenceSec}s trailing silence in ${integrity.durationSec.toFixed(1)}s clip${finishNote})`
+    );
+  }
 
   const { error: uploadErr } = await params.admin.storage
     .from("tts-audio")
@@ -476,6 +564,8 @@ export interface PreloadStats {
   ttsRemaining: number;
   ttsQuotaExhausted?: boolean;
   ttsErrors?: string[];
+  saintSource?: "cache" | "universalis" | "fallback" | "none";
+  saintDiagnostic?: string;
   elapsedMs: number;
 }
 
@@ -511,8 +601,12 @@ export async function preloadDateContent(
     "You are a thoughtful biblical scholar and spiritual director writing for a personal Christian meditation practice. Provide a clear, accessible exegesis of the provided Scripture passage. Explain the literary and historical context, clarify difficult words, and highlight practical spiritual meaning. Keep readability at Grade 7-9, maintain mainstream Catholic/Christian theological continuity, refer briefly to Church Fathers only if directly helpful, and avoid eccentric or speculative claims. Length: 350-450 words.";
 
   // 1. Ensure daily_readings_cache is populated for dateKey
+  let liturgicalTitle = dateKey;
+  let liturgicalMeta = "";
   let readings: ReadingItem[] = [];
   let saint: SaintOfDay | null = null;
+  let saintSource: PreloadStats["saintSource"] = "none";
+  let saintDiagnostic: string | undefined;
 
   const { data: cachedReadingRow } = await admin
     .from("daily_readings_cache")
@@ -525,31 +619,84 @@ export async function preloadDateContent(
     Array.isArray(cachedReadingRow.readings_json) &&
     cachedReadingRow.readings_json.length > 0
   ) {
+    liturgicalTitle = cachedReadingRow.liturgical_title || dateKey;
+    liturgicalMeta = cachedReadingRow.liturgical_meta || "";
     readings = cachedReadingRow.readings_json as ReadingItem[];
     saint = (cachedReadingRow.saint_json as SaintOfDay | null) || null;
-    if (!saint) {
+    if (saint) {
+      saintSource = "cache";
+    } else {
       try {
-        const healedSaint = await fetchUniversalisSaint(dateKey);
-        if (healedSaint) {
-          saint = healedSaint;
-          await admin
-            .from("daily_readings_cache")
-            .update({ saint_json: saint })
-            .eq("date_key", dateKey);
+        const diagRes = await fetchUniversalisSaintWithDiag(dateKey);
+        if (diagRes.saint) {
+          saint = diagRes.saint;
+          saintSource = "universalis";
+        } else {
+          saintDiagnostic = diagRes.diagnostic;
         }
-      } catch {
-        // Leave saint null so the next preload pass can retry cleanly.
+      } catch (err) {
+        saintDiagnostic = err instanceof Error ? err.message : String(err);
+      }
+
+      if (!saint && apiKey) {
+        try {
+          const fallbackSaint = await generateFallbackSaintOfDay({
+            apiKey,
+            dateKey,
+            liturgicalTitle,
+            liturgicalMeta,
+          });
+          if (fallbackSaint) {
+            saint = fallbackSaint;
+            saintSource = "fallback";
+          }
+        } catch (err) {
+          const fbMsg = err instanceof Error ? err.message : String(err);
+          saintDiagnostic = saintDiagnostic
+            ? `${saintDiagnostic}; fallback: ${fbMsg}`
+            : `fallback: ${fbMsg}`;
+        }
+      }
+
+      if (saint) {
+        await admin
+          .from("daily_readings_cache")
+          .update({ saint_json: saint })
+          .eq("date_key", dateKey);
       }
     }
   } else {
     const live = await fetchDailyUniversalis(dateKey);
+    liturgicalTitle = live.liturgicalTitle;
+    liturgicalMeta = live.liturgicalMeta;
     readings = live.readings;
     saint = live.saint;
 
+    if (saint) {
+      saintSource = "universalis";
+    } else if (apiKey) {
+      try {
+        const fallbackSaint = await generateFallbackSaintOfDay({
+          apiKey,
+          dateKey,
+          liturgicalTitle,
+          liturgicalMeta,
+        });
+        if (fallbackSaint) {
+          saint = fallbackSaint;
+          saintSource = "fallback";
+        }
+      } catch (err) {
+        saintDiagnostic = `fallback: ${
+          err instanceof Error ? err.message : String(err)
+        }`;
+      }
+    }
+
     await admin.from("daily_readings_cache").upsert({
       date_key: dateKey,
-      liturgical_title: live.liturgicalTitle,
-      liturgical_meta: live.liturgicalMeta,
+      liturgical_title: liturgicalTitle,
+      liturgical_meta: liturgicalMeta,
       readings_json: readings,
       saint_json: saint,
       fetched_at: new Date().toISOString(),
@@ -828,6 +975,8 @@ export async function preloadDateContent(
     ttsRemaining,
     ...(quotaExhausted ? { ttsQuotaExhausted: true } : {}),
     ...(ttsErrors.length > 0 ? { ttsErrors } : {}),
+    saintSource,
+    ...(saintDiagnostic ? { saintDiagnostic } : {}),
     elapsedMs: Date.now() - startedAt,
   };
 }

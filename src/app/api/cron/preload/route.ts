@@ -27,10 +27,13 @@ export async function GET(request: Request) {
   const currentHour = getSASTHour();
   const targetDate = resolveOvernightPreloadDateKey(dateKey, currentHour);
 
+  const { searchParams } = new URL(request.url);
+  const includeAudio = searchParams.get("audio") !== "0";
+
   let preload: Record<string, unknown> = {};
   try {
     preload = (await preloadDateContent(admin, targetDate, {
-      includeAudio: true,
+      includeAudio,
       maxTtsPerRun: 2,
     })) as unknown as Record<string, unknown>;
   } catch (err) {
