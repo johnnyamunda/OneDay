@@ -26,6 +26,10 @@ const SIGNED_URL_TTL_SECONDS = 60 * 60 * 12;
 export const SERENITY_PRAYER_VOICE = "Charon";
 export const PERMANENT_TTS_DATE_KEY = "permanent";
 
+export function buildTtsInputText(clipped: string): string {
+  return clipped.trim();
+}
+
 export interface TtsCacheIdentity {
   clipped: string;
   cacheKey: string;
@@ -295,6 +299,7 @@ export async function generateAndCacheTtsAudio(params: {
   readingTitle?: string;
   isPatristic?: boolean;
   timeoutMs?: number;
+  force?: boolean;
 }): Promise<{
   audioUrl: string;
   voiceName: string;
@@ -312,23 +317,25 @@ export async function generateAndCacheTtsAudio(params: {
   });
 
   // Check Supabase Storage cache first for instant replay across Tablet / Phone / Web
-  const { data: existing } = await params.dbClient
-    .from("tts_audio_cache")
-    .select("storage_path")
-    .eq("cache_key", cacheKey)
-    .maybeSingle();
+  if (!params.force) {
+    const { data: existing } = await params.dbClient
+      .from("tts_audio_cache")
+      .select("storage_path")
+      .eq("cache_key", cacheKey)
+      .maybeSingle();
 
-  if (existing?.storage_path) {
-    const { data: signed } = await params.admin.storage
-      .from("tts-audio")
-      .createSignedUrl(existing.storage_path, SIGNED_URL_TTL_SECONDS);
-    if (signed?.signedUrl) {
-      return {
-        audioUrl: signed.signedUrl,
-        voiceName: params.voiceName,
-        cached: true,
-        cacheKey,
-      };
+    if (existing?.storage_path) {
+      const { data: signed } = await params.admin.storage
+        .from("tts-audio")
+        .createSignedUrl(existing.storage_path, SIGNED_URL_TTL_SECONDS);
+      if (signed?.signedUrl) {
+        return {
+          audioUrl: signed.signedUrl,
+          voiceName: params.voiceName,
+          cached: true,
+          cacheKey,
+        };
+      }
     }
   }
 
@@ -347,7 +354,7 @@ export async function generateAndCacheTtsAudio(params: {
         {
           parts: [
             {
-              text: `Read the following quietly, warmly, and unhurriedly in a calm liturgical cadence:\n\n${clipped}`,
+              text: buildTtsInputText(clipped),
             },
           ],
         },
@@ -406,6 +413,7 @@ export async function generateAndCacheTtsAudio(params: {
     storage_path: storagePath,
     mime_type: "audio/wav",
     voice_name: params.voiceName,
+    created_at: new Date().toISOString(),
   });
 
   const { data: signed, error: signErr } = await params.admin.storage
@@ -456,7 +464,8 @@ export async function getSerenityPrayerAudioUrl(
 export async function ensureSerenityPrayerAudio(
   admin: SupabaseClient,
   serenityText: string,
-  timeoutMs = 48000
+  timeoutMs = 48000,
+  force = false
 ): Promise<{
   audioUrl: string;
   voiceName: string;
@@ -473,6 +482,7 @@ export async function ensureSerenityPrayerAudio(
     readingTitle: "",
     isPatristic: false,
     timeoutMs,
+    force,
   });
 }
 

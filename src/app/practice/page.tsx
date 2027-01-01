@@ -7,6 +7,7 @@ import { AppShell } from "@/components/AppShell";
 import { ScriptureReader } from "@/components/ScriptureReader";
 import { ReflectionForm } from "@/components/ReflectionForm";
 import { IntentionList } from "@/components/IntentionList";
+import { NumberInput } from "@/components/NumberInput";
 import { VoicePlayer } from "@/components/VoicePlayer";
 import { bells, wakeLock } from "@/lib/audio";
 import {
@@ -457,16 +458,16 @@ export default function PracticePage() {
               <label className="block text-xs text-[var(--muted)]">
                 Scripture &amp; reflection (suggested min)
               </label>
-              <input
-                type="number"
+              <NumberInput
                 min={1}
                 max={45}
+                fallback={4}
                 className="input-field tabular-nums"
                 value={setupDur.scripture}
-                onChange={(e) =>
+                onChange={(val) =>
                   setSetupDur((d) => ({
                     ...d,
-                    scripture: parseInt(e.target.value, 10) || 4,
+                    scripture: val,
                   }))
                 }
               />
@@ -476,16 +477,16 @@ export default function PracticePage() {
               <label className="block text-xs text-[var(--muted)]">
                 Jesus Prayer transition (min)
               </label>
-              <input
-                type="number"
+              <NumberInput
                 min={1}
                 max={10}
+                fallback={1}
                 className="input-field tabular-nums"
                 value={setupDur.jesus}
-                onChange={(e) =>
+                onChange={(val) =>
                   setSetupDur((d) => ({
                     ...d,
-                    jesus: parseInt(e.target.value, 10) || 1,
+                    jesus: val,
                   }))
                 }
               />
@@ -495,16 +496,16 @@ export default function PracticePage() {
               <label className="block text-xs text-[var(--accent)] font-medium">
                 Stage 3.1 Focused Attention (min)
               </label>
-              <input
-                type="number"
+              <NumberInput
                 min={1}
                 max={90}
+                fallback={15}
                 className="input-field tabular-nums"
                 value={setupDur.focused}
-                onChange={(e) =>
+                onChange={(val) =>
                   setSetupDur((d) => ({
                     ...d,
-                    focused: parseInt(e.target.value, 10) || 15,
+                    focused: val,
                   }))
                 }
               />
@@ -514,16 +515,16 @@ export default function PracticePage() {
               <label className="block text-xs text-[var(--accent)] font-medium">
                 Stage 3.2 Open Awareness (min)
               </label>
-              <input
-                type="number"
+              <NumberInput
                 min={1}
                 max={90}
+                fallback={15}
                 className="input-field tabular-nums"
                 value={setupDur.open}
-                onChange={(e) =>
+                onChange={(val) =>
                   setSetupDur((d) => ({
                     ...d,
-                    open: parseInt(e.target.value, 10) || 15,
+                    open: val,
                   }))
                 }
               />

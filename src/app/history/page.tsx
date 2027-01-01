@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { NumberInput } from "@/components/NumberInput";
 import { formatShortDate, getDateKeySAST } from "@/lib/sast";
 import type { ExperienceRating, UnifiedStats } from "@/lib/types";
 
@@ -506,15 +507,13 @@ export default function HistoryPage() {
                 <label className="block text-xs text-[var(--muted)]">
                   Minutes
                 </label>
-                <input
-                  type="number"
+                <NumberInput
                   min={1}
                   max={240}
+                  fallback={40}
                   className="input-field text-sm tabular-nums"
                   value={bfMinutes}
-                  onChange={(e) =>
-                    setBfMinutes(parseInt(e.target.value, 10) || 40)
-                  }
+                  onChange={setBfMinutes}
                   required
                 />
               </div>
@@ -585,33 +584,36 @@ export default function HistoryPage() {
                 <label className="block text-xs text-[var(--muted)]">
                   Sessions
                 </label>
-                <input
-                  type="number"
+                <NumberInput
+                  min={0}
+                  fallback={0}
                   className="input-field text-sm tabular-nums"
                   value={legPractices}
-                  onChange={(e) => setLegPractices(parseInt(e.target.value, 10) || 0)}
+                  onChange={setLegPractices}
                 />
               </div>
               <div className="space-y-1">
                 <label className="block text-xs text-[var(--muted)]">
                   Streak days
                 </label>
-                <input
-                  type="number"
+                <NumberInput
+                  min={0}
+                  fallback={0}
                   className="input-field text-sm tabular-nums"
                   value={legStreak}
-                  onChange={(e) => setLegStreak(parseInt(e.target.value, 10) || 0)}
+                  onChange={setLegStreak}
                 />
               </div>
               <div className="space-y-1">
                 <label className="block text-xs text-[var(--muted)]">
                   Est. minutes
                 </label>
-                <input
-                  type="number"
+                <NumberInput
+                  min={0}
+                  fallback={0}
                   className="input-field text-sm tabular-nums"
                   value={legMinutes}
-                  onChange={(e) => setLegMinutes(parseInt(e.target.value, 10) || 0)}
+                  onChange={setLegMinutes}
                 />
               </div>
               <div className="space-y-1">

@@ -12,6 +12,7 @@ import {
   Smartphone,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { NumberInput } from "@/components/NumberInput";
 import { useTheme } from "@/components/ThemeProvider";
 import { VoicePlayer } from "@/components/VoicePlayer";
 import { createClient } from "@/lib/supabase/client";
@@ -264,52 +265,52 @@ export default function SettingsPage() {
               <label className="block text-xs text-[var(--muted)]">
                 Scripture (min)
               </label>
-              <input
-                type="number"
+              <NumberInput
+                min={1}
+                max={45}
+                fallback={4}
                 className="input-field text-sm tabular-nums"
                 value={settings.scriptureMin}
-                onChange={(e) =>
-                  updateField("scriptureMin", parseInt(e.target.value, 10) || 4)
-                }
+                onChange={(val) => updateField("scriptureMin", val)}
               />
             </div>
             <div className="space-y-1">
               <label className="block text-xs text-[var(--muted)]">
                 Jesus Prayer (min)
               </label>
-              <input
-                type="number"
+              <NumberInput
+                min={1}
+                max={10}
+                fallback={1}
                 className="input-field text-sm tabular-nums"
                 value={settings.jesusPrayerMin}
-                onChange={(e) =>
-                  updateField("jesusPrayerMin", parseInt(e.target.value, 10) || 1)
-                }
+                onChange={(val) => updateField("jesusPrayerMin", val)}
               />
             </div>
             <div className="space-y-1">
               <label className="block text-xs text-[var(--accent)] font-medium">
                 Focused Attention (min)
               </label>
-              <input
-                type="number"
+              <NumberInput
+                min={1}
+                max={90}
+                fallback={15}
                 className="input-field text-sm tabular-nums"
                 value={settings.focusedMin}
-                onChange={(e) =>
-                  updateField("focusedMin", parseInt(e.target.value, 10) || 15)
-                }
+                onChange={(val) => updateField("focusedMin", val)}
               />
             </div>
             <div className="space-y-1">
               <label className="block text-xs text-[var(--accent)] font-medium">
                 Open Awareness (min)
               </label>
-              <input
-                type="number"
+              <NumberInput
+                min={1}
+                max={90}
+                fallback={15}
                 className="input-field text-sm tabular-nums"
                 value={settings.openMin}
-                onChange={(e) =>
-                  updateField("openMin", parseInt(e.target.value, 10) || 15)
-                }
+                onChange={(val) => updateField("openMin", val)}
               />
             </div>
           </div>

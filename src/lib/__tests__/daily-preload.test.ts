@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildTtsInputText,
   computeTtsCacheIdentity,
   isQuotaExhaustedError,
   isTransientGeminiError,
@@ -11,6 +12,18 @@ import {
 } from "../daily-preload";
 import { pcmToWavBuffer, validateWavSpeechIntegrity } from "../pcm-to-wav";
 import { DEFAULT_PRAYERS } from "../types";
+
+describe("buildTtsInputText", () => {
+  it("trims cleanly without prepending spoken style instructions", () => {
+    const raw = "  The Lord is my shepherd; there is nothing I shall want.\n  ";
+    const result = buildTtsInputText(raw);
+    expect(result).toBe(
+      "The Lord is my shepherd; there is nothing I shall want."
+    );
+    expect(result).not.toMatch(/read the following/i);
+    expect(result).not.toMatch(/liturgical/i);
+  });
+});
 
 describe("computeTtsCacheIdentity", () => {
   it("produces deterministic keys for identical inputs", () => {
